@@ -199,9 +199,9 @@ class MovieBoxEngine:
         self.device_id = generate_device_id()
         self.bearer_token: Optional[str] = None
         if cr:
-            self.session = cr.Session(impersonate="chrome120")
+            self.session = cr.Session(impersonate="chrome120", proxy=os.getenv("PROXY_URL") or None)
         else:
-            self.session = httpx.Client(timeout=25, follow_redirects=True)
+            self.session = httpx.Client(timeout=25, follow_redirects=True, proxy=os.getenv("PROXY_URL") or None)
 
     @classmethod
     def get_instance(cls) -> "MovieBoxEngine":
@@ -216,7 +216,12 @@ class MovieBoxEngine:
         resp = self.session.get(BOOTSTRAP_URL, headers=headers, timeout=20)
         x_user = resp.headers.get("x-user")
         if not x_user:
-            raise HTTPException(status_code=502, detail="Failed to bootstrap MovieBox token")
+            snippet = (getattr(resp, "text", "") or "")[:200].replace("\n", " ")
+            print(f"[bootstrap] no x-user header: HTTP {resp.status_code} body={snippet!r}", flush=True)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to bootstrap MovieBox token (upstream HTTP {resp.status_code}; likely IP/region block, set PROXY_URL)",
+            )
         token_data = json.loads(x_user)
         token = token_data.get("token")
         if not token:
