@@ -198,10 +198,51 @@ class MovieBoxEngine:
     def __init__(self):
         self.device_id = generate_device_id()
         self.bearer_token: Optional[str] = None
+        self.proxy: Optional[str] = os.getenv("PROXY_URL") or None
+        self.auto_proxy = os.getenv("AUTO_PROXY", "1").lower() not in ("0", "false", "no", "")
+        self.session = self._make_session(self.proxy)
+
+    @staticmethod
+    def _make_session(proxy: Optional[str]):
         if cr:
-            self.session = cr.Session(impersonate="chrome120", proxy=os.getenv("PROXY_URL") or None)
-        else:
-            self.session = httpx.Client(timeout=25, follow_redirects=True, proxy=os.getenv("PROXY_URL") or None)
+            return cr.Session(impersonate="chrome120", proxies={"http": proxy, "https": proxy} if proxy else None)
+        import httpx as _httpx
+        return _httpx.Client(timeout=25, follow_redirects=True, proxy=proxy)
+
+    @staticmethod
+    def _fetch_proxy_list() -> List[str]:
+        """Free proxy list from PROXY_LIST_API (host:port per line)."""
+        import random
+        import httpx as _httpx
+        api_url = os.getenv("PROXY_LIST_API", "https://drlabapis.onrender.com/api/getproxy")
+        try:
+            r = _httpx.get(api_url, params={"protocol": "http", "anonymity": "all"}, timeout=15)
+            lines = [l.strip() for l in r.text.splitlines() if re.fullmatch(r"[\d.]+:\d+", l.strip())]
+        except Exception as e:
+            print(f"[proxy] list fetch failed: {e}", flush=True)
+            return []
+        random.shuffle(lines)
+        return lines
+
+    def _rotate_proxy(self) -> bool:
+        """Try free proxies until one can bootstrap a token. Returns True on success."""
+        max_tries = int(os.getenv("PROXY_MAX_TRIES", "40"))
+        for hostport in self._fetch_proxy_list()[:max_tries]:
+            proxy = f"http://{hostport}"
+            sess = self._make_session(proxy)
+            try:
+                headers = build_auth_headers("GET", BOOTSTRAP_URL, device_id=self.device_id)
+                resp = sess.get(BOOTSTRAP_URL, headers=headers, timeout=8)
+                x_user = resp.headers.get("x-user")
+                token = json.loads(x_user).get("token") if x_user else None
+            except Exception:
+                continue
+            if token:
+                print(f"[proxy] using {proxy}", flush=True)
+                self.session, self.proxy, self.bearer_token = sess, proxy, token
+                return True
+        print("[proxy] no working proxy found", flush=True)
+        return False
 
     @classmethod
     def get_instance(cls) -> "MovieBoxEngine":
@@ -213,14 +254,21 @@ class MovieBoxEngine:
         if self.bearer_token and not force:
             return self.bearer_token
         headers = build_auth_headers("GET", BOOTSTRAP_URL, device_id=self.device_id)
-        resp = self.session.get(BOOTSTRAP_URL, headers=headers, timeout=20)
+        try:
+            resp = self.session.get(BOOTSTRAP_URL, headers=headers, timeout=20)
+        except Exception:
+            if self.auto_proxy and self._rotate_proxy():
+                return self.bearer_token
+            raise HTTPException(status_code=502, detail="Failed to bootstrap MovieBox token (connection error)")
         x_user = resp.headers.get("x-user")
+        if not x_user and self.auto_proxy and resp.status_code in (403, 429) and self._rotate_proxy():
+            return self.bearer_token
         if not x_user:
             snippet = (getattr(resp, "text", "") or "")[:200].replace("\n", " ")
             print(f"[bootstrap] no x-user header: HTTP {resp.status_code} body={snippet!r}", flush=True)
             raise HTTPException(
                 status_code=502,
-                detail=f"Failed to bootstrap MovieBox token (upstream HTTP {resp.status_code}; likely IP/region block, set PROXY_URL)",
+                detail=f"Failed to bootstrap MovieBox token (upstream HTTP {resp.status_code}; likely IP/region block, auto-proxy also failed; try a residential PROXY_URL)",
             )
         token_data = json.loads(x_user)
         token = token_data.get("token")
@@ -251,6 +299,8 @@ class MovieBoxEngine:
             resp = self.session.get(full_url, headers=headers, timeout=25)
         if resp.status_code in (401, 441) and retry_auth:
             self.bootstrap_token(force=True)
+            return self.api_request(method, path_or_url, body_dict, use_token, retry_auth=False)
+        if resp.status_code == 403 and retry_auth and self.auto_proxy and self._rotate_proxy():
             return self.api_request(method, path_or_url, body_dict, use_token, retry_auth=False)
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail=f"API returned HTTP {resp.status_code}")
